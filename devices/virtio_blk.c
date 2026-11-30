@@ -10,16 +10,24 @@
 #define F_RO (1ull << 5)
 #define F_BLK_SIZE (1ull << 6)
 #define F_FLUSH (1ull << 9)
+#define F_DISCARD (1ull << 13)
 
 #define T_IN 0
 #define T_OUT 1
 #define T_FLUSH 4
 #define T_GET_ID 8
+#define T_DISCARD 11
 #define T_APPLE_BARRIER 0x10000
 
 #define S_OK 0
 #define S_IOERR 1
 #define S_UNSUPP 2
+
+/* Discard limits told to the guest (config fields max_discard_sectors / max_discard_seg /
+   discard_sector_alignment). Each segment is {le64 sector, le32 num_sectors, le32 flags}. */
+#define DISCARD_MAX_SECTORS (1u << 22) /* 2 GB per segment */
+#define DISCARD_MAX_SEGS 32
+#define DISCARD_ALIGN_SECTORS 8        /* 4 KB, the host's block */
 
 /* Disk I/O straight between the file and the guest's buffers: the
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
@@ -76,6 +84,25 @@ static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t *written) {
     case T_FLUSH:
         if (hv_disk_flush(b->disk) != 0) status = S_IOERR;
         break;
+    case T_DISCARD: {
+        /* The guest says these sectors no longer hold anything: free their host blocks, so the disk file
+           shrinks back as macOS deletes files. Without this the sparse file only ever grew. */
+        uint32_t rlen = readable(e);
+        uint64_t capacity = b->disk->size / 512;
+        if (b->disk->readonly || rlen < sizeof hdr || (rlen - sizeof hdr) % 16 || (rlen - sizeof hdr) / 16 > DISCARD_MAX_SEGS) {
+            status = S_IOERR;
+            break;
+        }
+        for (uint32_t i = 0; i < (rlen - sizeof hdr) / 16 && status == S_OK; i++) {
+            struct { uint64_t sector; uint32_t sectors, flags; } seg;
+            if (hv_virtq_read(v, e, (uint32_t)sizeof hdr + i * 16, &seg, 16) != 16 || seg.sectors > DISCARD_MAX_SECTORS ||
+                seg.sector > capacity || seg.sectors > capacity - seg.sector)
+                status = S_IOERR;
+            else if (hv_disk_discard(b->disk, seg.sector * 512, (uint64_t)seg.sectors * 512) != 0)
+                status = S_IOERR;
+        }
+        break;
+    }
     case T_GET_ID: {
         char id[20] = "hengevm-disk";
         uint32_t n = data < 20 ? data : 20;
@@ -265,7 +292,9 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     HvVirtioBlk *b = calloc(1, sizeof *b);
     if (!b) return NULL;
     HvVirtio *v = &b->vio;
-    hv_virtio_init(v, m, 2, 0x010000, 1, F_SEG_MAX | F_BLK_SIZE | F_FLUSH | (disk->readonly ? F_RO : 0));
+    /* HV_BLK_DISCARD=0: do not offer discard (the disk file then only grows, as before). */
+    int discard = !disk->readonly && !(getenv("HV_BLK_DISCARD") && !atoi(getenv("HV_BLK_DISCARD")));
+    hv_virtio_init(v, m, 2, 0x010000, 1, F_SEG_MAX | F_BLK_SIZE | F_FLUSH | (disk->readonly ? F_RO : 0) | (discard ? F_DISCARD : 0));
     v->dev = b;
     v->notify = notify;
     b->disk = disk;
@@ -295,6 +324,12 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     memcpy(v->config + 12, &seg_max, 4);
     memcpy(v->config + 20, &blk_size, 4);
     memcpy(v->config + 34, &num_queues, 2);
+    if (discard) {
+        uint32_t max_sectors = DISCARD_MAX_SECTORS, max_segs = DISCARD_MAX_SEGS, align = DISCARD_ALIGN_SECTORS;
+        memcpy(v->config + 36, &max_sectors, 4);
+        memcpy(v->config + 40, &max_segs, 4);
+        memcpy(v->config + 44, &align, 4);
+    }
     memcpy(v->config + 60, &apple_type, 4);
     v->config_len = 96;
     if (apple_variant) {
