@@ -1,14 +1,20 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* fallocate, for the host-side tests */
+#endif
 #include <fcntl.h>
 #include <errno.h>
+#include <string.h>
 #include "../core/machine.h"
 #include "disk.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 #define DISK_IO_CHUNK (128u << 20)
+#define DISK_HOLE_ALIGN 4096ull /* the host file system's block: F_PUNCHHOLE wants offset and length in whole blocks */
 
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
     d->wfd = -1;
@@ -83,4 +89,26 @@ int hv_disk_flush(HvDisk *d) {
     case 2: return fcntl(d->fd, F_BARRIERFSYNC) == -1 ? -1 : 0;
     default: return fsync(d->fd);
     }
+}
+
+int hv_disk_discard(HvDisk *d, uint64_t off, uint64_t len) {
+    if (d->readonly || off > d->size || len > d->size - off) return -1;
+    uint64_t start = (d->offset + off + DISK_HOLE_ALIGN - 1) & ~(DISK_HOLE_ALIGN - 1); /* inwards: never free more than asked */
+    uint64_t end = (d->offset + off + len) & ~(DISK_HOLE_ALIGN - 1);
+    if (end <= start) return 0;
+    int r;
+#if defined(F_PUNCHHOLE)
+    struct fpunchhole ph = {.fp_flags = 0, .reserved = 0, .fp_offset = (off_t)start, .fp_length = (off_t)(end - start)};
+    r = fcntl(d->fd, F_PUNCHHOLE, &ph);
+#elif defined(__linux__)
+    r = fallocate(d->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)start, (off_t)(end - start)); /* host-side tests */
+#else
+    r = -1, errno = ENOTSUP;
+#endif
+    if (r == 0) return 0;
+    /* A file system that cannot punch holes just keeps the blocks: the guest must not see an error for that. */
+    static int reported;
+    if (reported++ < 3) fprintf(stderr, "hengevm: disk: freeing %llu KB at +%llx failed: %s\n", (unsigned long long)((end - start) >> 10),
+                                (unsigned long long)start, strerror(errno));
+    return 0;
 }

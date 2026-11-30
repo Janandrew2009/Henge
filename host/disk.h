@@ -19,5 +19,10 @@ void hv_disk_close(HvDisk *d);
 int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len);
 int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len);
 int hv_disk_flush(HvDisk *d);
+/* Give back the host blocks behind guest bytes [off, off + len): the file keeps its size, the range reads as
+   zeros afterwards, and the space returns to the host. Only whole host blocks inside the range are freed (the
+   ragged ends stay, as a discard is only a hint). Returns 0, also when the host file system cannot punch
+   holes (nothing is freed then); -1 on an access past the end or a read-only disk. */
+int hv_disk_discard(HvDisk *d, uint64_t off, uint64_t len);
 
 #endif
